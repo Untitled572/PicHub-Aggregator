@@ -54,6 +54,7 @@ internal data class Picture(
 
 internal data class PictureDetails(
     val source: String?,
+    val artistName: String?,
     val categories: List<String>,
     val width: Int,
     val height: Int,
@@ -69,12 +70,14 @@ private data class PictureResponse(
     val id: Long? = null,
     val distributionRef: String? = null,
     val source: String? = null,
+    val artistName: String? = null,
     val categories: List<String> = emptyList(),
     val feedback: Vote? = null,
     val feedbackSupported: Boolean = true
 )
 
 internal data class AppTag(val id: String, val name: String)
+internal data class AppSource(val id: Long, val name: String)
 
 internal enum class Vote(val parameter: String) {
     Like("like"),
@@ -108,13 +111,18 @@ internal class PicHubClient {
         })
         .build()
 
-    suspend fun getPicture(connection: PicHubConnection, direction: PictureDirection?, file: File): Picture =
+    suspend fun getPicture(
+        connection: PicHubConnection,
+        direction: PictureDirection?,
+        file: File,
+        sourceIds: Set<Long> = emptySet()
+    ): Picture =
         withContext(Dispatchers.IO) {
             val directory = file.parentFile ?: throw PicHubException("无法创建图片缓存")
             if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
                 throw PicHubException("无法创建图片缓存")
             }
-            val url = connection.nextImage(direction)
+            val url = connection.nextImage(direction, sourceIds)
             val request = Request.Builder()
                 .url(url)
                 .header("Accept", "application/json, image/*")
@@ -137,6 +145,9 @@ internal class PicHubClient {
     private suspend fun pictureResponse(connection: PicHubConnection, request: Request, file: File): PictureResponse =
         pictureCall(connection, request) { response ->
         if (!response.isSuccessful) throw pictureHttpFailure(response, metadata = true)
+        if (request.url.queryParameter("source_ids") != null && response.header("X-PicHub-Source-Filter") != "applied") {
+            throw PicHubException("请更新服务端以使用 App 图源筛选")
+        }
         val body = response.body ?: throw PicHubException("服务器没有返回图片")
         if (body.contentType()?.type == "image") {
             pictureStage("图片下载") { copyPicture(body, file) }
@@ -146,6 +157,7 @@ internal class PicHubClient {
             return@pictureCall PictureResponse(
                 code = response.code,
                 source = debugMetadata?.optString("source")?.takeIf { it.isNotBlank() },
+                artistName = (debugMetadata?.opt("artist_name") as? String)?.trim()?.takeIf { it.isNotEmpty() },
                 categories = debugMetadata?.optJSONArray("categories").strings()
             )
         }
@@ -164,6 +176,7 @@ internal class PicHubClient {
                 id = json.optLong("image_id").takeIf { it > 0 },
                 distributionRef = json.optString("distribution_ref", "").takeIf { it.isNotBlank() },
                 source = (json.opt("source") as? String)?.trim()?.takeIf { it.isNotEmpty() },
+                artistName = (json.opt("artist_name") as? String)?.trim()?.takeIf { it.isNotEmpty() },
                 categories = json.optJSONArray("categories").strings(),
                 feedback = Vote.fromWire(json.optString("feedback")),
                 feedbackSupported = json.optBoolean("feedback_supported", true)
@@ -218,11 +231,12 @@ internal class PicHubClient {
             feedbackSupported = metadata.feedbackSupported,
             details = PictureDetails(
                 source = metadata.source,
+                artistName = metadata.artistName,
                 categories = metadata.categories,
                 width = width,
                 height = height,
                 bytes = file.length(),
-                requestPath = url.encodedPath,
+                requestPath = pictureRequestPath(url),
                 responseCode = metadata.code,
                 elapsedMillis = SystemClock.elapsedRealtime() - started
             )
@@ -251,6 +265,23 @@ internal class PicHubClient {
                     val row = rows.optJSONObject(index) ?: return@mapNotNull null
                     val id = row.optString("id")
                     id.takeIf { it.isNotBlank() }?.let { AppTag(it, row.optString("name").ifBlank { id }) }
+                }
+            }
+        }
+
+    suspend fun listSources(connection: PicHubConnection, key: String): List<AppSource> =
+        withContext(Dispatchers.IO) {
+            val url = connection.api("sources")
+            val request = Request.Builder().url(url).header("Authorization", "Bearer $key").build()
+            client(connection, url).newCall(request).withResponse { response ->
+                if (response.code == 404) throw PicHubException("请更新服务端以使用 App 图源筛选")
+                if (!response.isSuccessful) throw feedbackError(response.code)
+                val body = response.body ?: throw PicHubException("服务端未返回图源列表")
+                val rows = JSONObject(body.source().readUtf8AtMost(256 * 1024L)).getJSONArray("sources")
+                (0 until rows.length()).mapNotNull { index ->
+                    val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                    val id = row.optLong("id")
+                    id.takeIf { it > 0 }?.let { AppSource(it, row.optString("name").ifBlank { "图源 #$id" }) }
                 }
             }
         }
@@ -372,13 +403,17 @@ internal class PicHubClient {
         val stage = if (metadata) "图片信息获取失败" else "图片下载失败"
         val errorBody = if (metadata && code == 503) response.peekBody(1024).string() else ""
         val noSources = errorBody.contains("no available sources", ignoreCase = true)
-        val errorCode = runCatching { JSONObject(errorBody).optString("code") }.getOrNull()
+        val metadataError = runCatching { JSONObject(errorBody) }.getOrNull()
+        val errorCode = metadataError?.optString("code")
+        val sourceFilterUnavailable = errorCode == "source_filter_unavailable"
         val serverTimedOut = errorCode == "distribution_timeout"
         val debugFailed = errorCode == "debug_distribution_failed"
         val wait = retryAfterMillis(response.header("Retry-After"))
         val message = when {
             code == 429 -> "$stage，${rateLimitMessage(wait ?: 1_000L)}"
             noSources -> "服务暂时没有符合当前标签和方向的图源"
+            sourceFilterUnavailable -> metadataError?.optString("error")?.takeIf { it.isNotBlank() }
+                ?: "勾选的图源暂时无法取图"
             serverTimedOut -> "服务等待上游图源超时，请稍后刷新"
             debugFailed -> "调试图源本次取图失败，请检查图源和分支"
             errorCode == "distribution_mode_changed" -> "图源调试状态正在切换"
@@ -386,7 +421,7 @@ internal class PicHubClient {
             else -> "$stage（HTTP $code）"
         }
         val retryDelay = when {
-            noSources || serverTimedOut || debugFailed -> null
+            noSources || sourceFilterUnavailable || serverTimedOut || debugFailed -> null
             code == 429 -> wait ?: 1_000L
             code in setOf(408, 500, 502, 503, 504) -> wait ?: 350L
             else -> null

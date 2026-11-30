@@ -18,7 +18,7 @@ func (e *Engine) restorePrefetchPool() error {
 	var restored []*PoolEntry
 	for _, img := range images {
 		entry := &PoolEntry{
-			FileID: img.FileID, ImageID: img.ID, SourceID: img.SourceID, SourceName: img.SourceName,
+			FileID: img.FileID, ImageID: img.ID, SourceID: img.SourceID, SourceName: img.SourceName, ArtistName: img.ArtistName,
 			Width: img.Width, Height: img.Height, Format: img.Format, Orientation: GetOrientation(img.Width, img.Height),
 		}
 		available := img.FileID != "" && img.Width > 0 && img.Height > 0 && img.Format != "" && img.Format != "unknown" &&

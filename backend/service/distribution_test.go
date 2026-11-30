@@ -115,6 +115,47 @@ func TestEmptyDirectionPoolTriesOtherBranchAfterTimeout(t *testing.T) {
 	}
 }
 
+func TestSelectedSourcesUseMatchingPrefetchThenLive(t *testing.T) {
+	st, images, _, upstream := newTestImageStore(t)
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ProxyMode = true
+	if err := st.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	other := addHealthSource(t, st, model.Source{Name: "other", URL: upstream.URL, Enabled: true, Weight: 1})
+	selected := addHealthSource(t, st, model.Source{Name: "selected", URL: upstream.URL, Enabled: true, Weight: 1})
+	e := &Engine{
+		store: st, imageStore: images, httpClient: upstream.Client(),
+		distPool: NewDistributionPool(), demandTracker: NewDemandTracker(), sourceDemand: NewSourceDemandTracker(),
+	}
+	for _, src := range []model.Source{other, selected} {
+		img, err := images.DownloadAndStore(src.URL, src.URL, src.ID, src.Name, nil, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.distPool.Push(&PoolEntry{FileID: img.FileID, ImageID: img.ID, SourceID: src.ID, SourceName: src.Name})
+	}
+	for _, wantsCached := range []bool{true, false} {
+		result, _, err := e.RandomImageContext(context.Background(), "", "json", "", "", selected.ID, selected.ID+10)
+		if err != nil || result.SourceID != selected.ID || (result.URL == "") != wantsCached {
+			t.Fatalf("cached=%v, result=%+v, err=%v", wantsCached, result, err)
+		}
+		if e.distPool.SourceCounts()[other.ID] != 1 {
+			t.Fatal("unselected source was removed from the pool")
+		}
+	}
+	if _, _, err := e.RandomImageContext(context.Background(), "", "json", "", "", selected.ID+10); err == nil {
+		t.Fatal("unknown source IDs must not fall back to unselected sources")
+	}
+	result, _, err := e.RandomImage("", "json", "", "")
+	if err != nil || result.SourceID != other.ID {
+		t.Fatalf("unfiltered request should still consume other stock: result=%+v, err=%v", result, err)
+	}
+}
+
 func TestReplenishUsesPoolStockInsteadOfHistoricalCache(t *testing.T) {
 	st, images, _, upstream := newTestImageStore(t)
 	settings, err := st.GetSettings()

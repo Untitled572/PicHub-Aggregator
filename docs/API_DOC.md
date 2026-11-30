@@ -234,7 +234,10 @@ Returns cached health check results with last run timestamp.
 | GET | `/api/app/auth/check` | App 密钥 | `204`，验证权限。 |
 | GET | `/api/app/endpoints` | App 密钥 | `200`，返回启用的自定义接口及其绑定标签。 |
 | GET | `/api/app/tags` | App 密钥 | `200`，返回可选标签 `tags`。App 将所选标签作为取图请求的 `category` 参数。 |
+| GET | `/api/app/sources` | App 密钥 | `200`，返回可选图源 `sources`，每项包含 `id` 和 `name`。 |
 | POST | `/api/app/feedback` | App 密钥 | 带分发引用并声明 `Accept: application/json` 时返回 `200` 和当前状态。其他成功请求返回 `204`。 |
+
+App 未勾选图源时沿用分发接口的默认选源规则。勾选后会对 `/random` 或 `/e/{name}` 传入逗号分隔的 `source_ids`，只从这些图源的预取库存或上游取图。标签和方向限制同时生效。
 
 App 使用 `Authorization: Bearer <App 密钥>`。反馈提交 `image_id`、取图返回的 `distribution_ref`、唯一 `request_id` 和 `vote`。赞、踩、撤销分别为 `like`、`dislike`、`none`。重试同一操作时复用 `request_id`，改选时用新 ID。
 

@@ -359,6 +359,7 @@ private fun PictureInformation(picture: Picture, modifier: Modifier, landscape: 
             maxLines = if (landscape) 2 else 1,
             overflow = TextOverflow.Ellipsis
         )
+        details.artistName?.let { name -> DetailLine("作者  $name", 2) }
         val response = "HTTP\u00A0${details.responseCode}"
         val duration = "${details.elapsedMillis}\u00A0ms"
         if (landscape) {

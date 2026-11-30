@@ -136,6 +136,8 @@ private fun PicHubScreen(model: ViewerModel) {
 private fun SettingsScreen(model: ViewerModel, modifier: Modifier) {
     var choosingTags by rememberSaveable { mutableStateOf(false) }
     if (choosingTags) TagPicker(model) { choosingTags = false }
+    var choosingSources by rememberSaveable { mutableStateOf(false) }
+    if (choosingSources) SourcePicker(model) { choosingSources = false }
     val directoryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
         if (tree != null) model.updateSaveTree(tree)
     }
@@ -194,6 +196,16 @@ private fun SettingsScreen(model: ViewerModel, modifier: Modifier) {
                         trailingContent = { TextButton(onClick = { choosingTags = true }) { Text("选择 Tag") } }
                     )
                 }
+            }
+            if (model.draftAddress.isNotBlank()) {
+                val sourceCount = model.draftOptions.sourceIds.size
+                ListItem(
+                    headlineContent = { Text("图源") },
+                    supportingContent = {
+                        Text(if (sourceCount == 0) "沿用服务端设置" else "已选 $sourceCount 个图源")
+                    },
+                    trailingContent = { TextButton(onClick = { choosingSources = true }) { Text("选择图源") } }
+                )
             }
             if (model.draftAddress.trim().startsWith("http://", ignoreCase = true)) {
                 Text(

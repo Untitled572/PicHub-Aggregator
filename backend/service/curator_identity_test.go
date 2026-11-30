@@ -18,7 +18,7 @@ func TestCuratorImageIdentityPersistsForLiveAndPrefetchedImages(t *testing.T) {
 			fmt.Fprintf(w, `{"url":%q,"illust_id":"123456789"}`, imageServer.URL)
 			return
 		}
-		fmt.Fprintf(w, `{"url":%q,"illust_id":"123456789","page_index":0}`, imageServer.URL)
+		fmt.Fprintf(w, `{"url":%q,"illust_id":"123456789","page_index":0,"artist_id":"42","artist_name":"画师昵称"}`, imageServer.URL)
 	}))
 	defer source.Close()
 
@@ -46,9 +46,16 @@ func TestCuratorImageIdentityPersistsForLiveAndPrefetchedImages(t *testing.T) {
 	if e.distPool.Size() != 1 {
 		t.Fatal("expected a prefetched image")
 	}
+	e.distPool = NewDistributionPool()
+	if err := e.restorePrefetchPool(); err != nil {
+		t.Fatal(err)
+	}
 	prefetched, _, err := e.RandomImage("", "json", "", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if live.ArtistName != "画师昵称" || prefetched.ArtistName != live.ArtistName || prefetched.URL != "" {
+		t.Fatalf("unexpected live and restored author: %+v, %+v", live, prefetched)
 	}
 	if live.ImageID == 0 || prefetched.ImageID == live.ImageID {
 		t.Fatalf("expected distinct image IDs, live=%d, prefetched=%d", live.ImageID, prefetched.ImageID)
@@ -63,6 +70,10 @@ func TestCuratorImageIdentityPersistsForLiveAndPrefetchedImages(t *testing.T) {
 	missing, _, err := e.RandomImage("", "json", "", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if missing.ArtistName != "" {
+		t.Fatal("missing author should be omitted")
 	}
 
 	reopened, err := store.New(dbPath)

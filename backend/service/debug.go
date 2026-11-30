@@ -221,6 +221,7 @@ func (e *Engine) fetchDebugImage(parent context.Context, selected model.Source, 
 	}
 	direct := strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "image/") && !isRedirectStatus(resp.StatusCode)
 	imageURL := selected.URL
+	var artistName string
 	if direct {
 		if !timer.Stop() {
 			return nil, 0, context.DeadlineExceeded
@@ -248,6 +249,9 @@ func (e *Engine) fetchDebugImage(parent context.Context, selected model.Source, 
 				path = "url"
 			}
 			imageURL = resolveURL(selected.URL, gjson.GetBytes(body, path).String())
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 && gjson.ValidBytes(body) {
+				artistName = curatorArtistName(body)
+			}
 		} else {
 			imageURL = resolveURL(selected.URL, strings.TrimSpace(string(body)))
 		}
@@ -259,7 +263,7 @@ func (e *Engine) fetchDebugImage(parent context.Context, selected model.Source, 
 		resp.Body.Close()
 		cancelRequest(context.Canceled)
 	}
-	result = &Result{Debug: true, URL: imageURL, SourceID: selected.ID, SourceName: selected.Name, Categories: selected.Categories}
+	result = &Result{Debug: true, URL: imageURL, SourceID: selected.ID, SourceName: selected.Name, Categories: selected.Categories, ArtistName: artistName}
 	if orientation == "" && !wantImage {
 		if format == "json" {
 			return result, http.StatusOK, nil

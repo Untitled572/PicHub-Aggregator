@@ -167,6 +167,7 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec("ALTER TABLE images ADD COLUMN orientation TEXT DEFAULT ''")
 	_, _ = s.db.Exec("ALTER TABLE images ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE images ADD COLUMN pooled INTEGER NOT NULL DEFAULT 0")
+	_, _ = s.db.Exec("ALTER TABLE images ADD COLUMN artist_name TEXT NOT NULL DEFAULT ''")
 	if err := s.seedDefaults(); err != nil {
 
 		return err
@@ -615,7 +616,7 @@ func (s *Store) InsertImage(fileID, originalURL string, sourceID int64, sourceNa
 func (s *Store) InsertImageWithCuratorIdentity(fileID, originalURL string, sourceID int64, sourceName string, width, height int, format string, fileSize int64, categories string, orientation string, pooled bool, identity *CuratorImageIdentity) (int64, error) {
 	exec := s.db.Exec
 	var tx *sql.Tx
-	if identity != nil {
+	if identity != nil && identity.Origin != "" {
 		var err error
 		tx, err = s.db.Begin()
 		if err != nil {
@@ -629,8 +630,8 @@ func (s *Store) InsertImageWithCuratorIdentity(fileID, originalURL string, sourc
 		pooledInt = 1
 	}
 	result, err := exec(
-		"INSERT INTO images (file_id, original_url, source_id, source_name, width, height, format, file_size, categories, orientation, pooled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		fileID, originalURL, sourceID, sourceName, width, height, format, fileSize, categories, orientation, pooledInt,
+		"INSERT INTO images (file_id, original_url, source_id, source_name, width, height, format, file_size, categories, orientation, pooled, artist_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		fileID, originalURL, sourceID, sourceName, width, height, format, fileSize, categories, orientation, pooledInt, identity.Author(),
 	)
 	if err != nil {
 		return 0, err
@@ -692,7 +693,7 @@ func (s *Store) QueryPooledFileIDs() ([]string, error) {
 
 // ListPooledImages returns persisted, unconsumed inventory, newest first.
 func (s *Store) ListPooledImages() ([]model.CachedImage, error) {
-	rows, err := s.db.Query(`SELECT id, file_id, source_id, source_name, width, height, format, categories, is_saved
+	rows, err := s.db.Query(`SELECT id, file_id, source_id, source_name, width, height, format, categories, is_saved, artist_name
  FROM images WHERE pooled=1 ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
@@ -701,7 +702,7 @@ func (s *Store) ListPooledImages() ([]model.CachedImage, error) {
 	var images []model.CachedImage
 	for rows.Next() {
 		var img model.CachedImage
-		if err := rows.Scan(&img.ID, &img.FileID, &img.SourceID, &img.SourceName, &img.Width, &img.Height, &img.Format, &img.Categories, &img.IsSaved); err != nil {
+		if err := rows.Scan(&img.ID, &img.FileID, &img.SourceID, &img.SourceName, &img.Width, &img.Height, &img.Format, &img.Categories, &img.IsSaved, &img.ArtistName); err != nil {
 			return nil, err
 		}
 		images = append(images, img)

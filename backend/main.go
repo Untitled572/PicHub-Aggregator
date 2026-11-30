@@ -225,6 +225,7 @@ func registerAppRoutes(r *gin.Engine, h *handler.Handler, st *store.Store) {
 	app.GET("/auth/check", h.CheckAppFeedbackAuth)
 	app.GET("/endpoints", h.ListAppEndpoints)
 	app.GET("/tags", h.ListAppTags)
+	app.GET("/sources", h.ListAppSources)
 	app.POST("/feedback", h.AppFeedback)
 }
 

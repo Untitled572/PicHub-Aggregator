@@ -110,6 +110,27 @@ func (h *Handler) ListAppTags(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"tags": tags})
 }
 
+func (h *Handler) ListAppSources(c *gin.Context) {
+	if !h.requireAppKey(c) {
+		return
+	}
+	sources, err := h.store.ListSources()
+	if err != nil {
+		appFeedbackError(c, err)
+		return
+	}
+	type source struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	items := make([]source, 0, len(sources))
+	for _, src := range sources {
+		items = append(items, source{ID: src.ID, Name: src.Name})
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"sources": items})
+}
+
 func (h *Handler) ListAppEndpoints(c *gin.Context) {
 	if !h.requireAppKey(c) {
 		return

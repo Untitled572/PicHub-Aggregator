@@ -113,6 +113,19 @@ func TestAndroidFeedbackAuthorizationAndRetry(t *testing.T) {
 		t.Fatalf("built-in vertical tag missing: %s", scopeResponse.Body)
 	}
 
+	requireStatus(request(http.MethodGet, "/api/app/sources", "", ""), http.StatusUnauthorized)
+	sourceList := request(http.MethodGet, "/api/app/sources", key, "")
+	requireStatus(sourceList, http.StatusOK)
+	var response map[string][]map[string]json.RawMessage
+	if err := json.Unmarshal(sourceList.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	rows := response["sources"]
+	if len(rows) != 1 || len(rows[0]) != 2 || string(rows[0]["name"]) != "\"source\"" ||
+		string(rows[0]["id"]) != fmt.Sprint(sourceID) {
+		t.Fatalf("unexpected App source metadata: %s", sourceList.Body)
+	}
+
 	receipt := "e8dc6582-04ca-4d60-833b-d2537ed23d9d"
 	like := payload(imageID, receipt, "like")
 	var calls sync.WaitGroup

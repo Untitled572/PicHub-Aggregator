@@ -26,10 +26,14 @@ internal class PicHubConnection private constructor(
         if (tags.isEmpty() || tags == listOf("adaptive")) screen
         else PictureDirection.entries.singleOrNull { it.parameter in tags }
 
-    fun nextImage(direction: PictureDirection?): HttpUrl = distributionUrl.newBuilder()
+    fun nextImage(direction: PictureDirection?, sourceIds: Set<Long> = emptySet()): HttpUrl = distributionUrl.newBuilder()
         .setQueryParameter("format", "json")
         .removeAllQueryParameters("orientation")
-        .apply { if (direction != null) addQueryParameter("orientation", direction.parameter) }
+        .removeAllQueryParameters("source_ids")
+        .apply {
+            if (direction != null) addQueryParameter("orientation", direction.parameter)
+            if (sourceIds.isNotEmpty()) addQueryParameter("source_ids", sourceIds.sorted().joinToString(","))
+        }
         .build()
 
     fun api(vararg segments: String): HttpUrl = baseUrl.newBuilder()
@@ -70,6 +74,12 @@ internal class PicHubConnection private constructor(
             )
         }
     }
+}
+
+internal fun pictureRequestPath(url: HttpUrl): String {
+    val category = url.queryParameter("category")?.takeIf { it.isNotBlank() }
+    val query = category?.let { url.newBuilder().query(null).addQueryParameter("category", it).build().encodedQuery }
+    return url.encodedPath + if (query == null) "" else "?$query"
 }
 
 internal fun isPrivateAddress(address: InetAddress): Boolean {

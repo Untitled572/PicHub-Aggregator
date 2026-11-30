@@ -7,9 +7,17 @@ import (
 
 // A nil PageIndex means the source matched Curator but did not identify its page.
 type CuratorImageIdentity struct {
-	Origin    string
-	IllustID  string
-	PageIndex *int
+	Origin     string
+	IllustID   string
+	PageIndex  *int
+	ArtistName string
+}
+
+func (id *CuratorImageIdentity) Author() string {
+	if id == nil {
+		return ""
+	}
+	return id.ArtistName
 }
 
 func (s *Store) GetCuratorImageIdentity(imageID int64) (*CuratorImageIdentity, error) {

@@ -86,6 +86,7 @@ type ImageHistoryRecord struct {
 }
 
 type CachedImage struct {
+	ArtistName  string `json:"-"`
 	ID          int64  `json:"id"`
 	FileID      string `json:"file_id"`
 	OriginalURL string `json:"original_url"`

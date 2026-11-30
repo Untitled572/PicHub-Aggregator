@@ -93,6 +93,7 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
     private var savingFile: File? = null
     private var savingTree: Uri? = null
     private var selectedTree: Uri? = null
+    private var draftSourceServer = connection?.api("sources")
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -165,7 +166,7 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
     private fun pictureRequest(): PictureRequest? {
         val server = connection ?: return null
         val screen = direction ?: return null
-        return PictureRequest(server, server.pictureDirection(screen))
+        return PictureRequest(server, server.pictureDirection(screen), viewerOptions.sourceIds)
     }
 
     private fun prefetchNext() {
@@ -178,7 +179,7 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
         val file = newPictureFile()
         val result = viewModelScope.async {
             try {
-                Result.success(client.getPicture(request.server, request.direction, file))
+                Result.success(client.getPicture(request.server, request.direction, file, request.sourceIds))
             } catch (error: CancellationException) {
                 file.delete()
                 throw error
@@ -266,6 +267,7 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
     fun openSettings() {
         draftAddress = settings.address
         draftOptions = viewerOptions
+        draftSourceServer = connection?.api("sources")
         selectedTree = null
         draftFeedbackEnabled = feedbackEnabled
         draftKey = key
@@ -282,6 +284,11 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun updateAddress(address: String) {
+        val sourceServer = runCatching { PicHubConnection.parse(address).api("sources") }.getOrNull()
+        if (sourceServer != null && sourceServer != draftSourceServer) {
+            selectDraftSources(emptySet())
+            draftSourceServer = sourceServer
+        }
         draftAddress = address
         val savedFeedbackUrl = connection?.api("feedback")
         if (savedFeedbackUrl != null && key.isNotEmpty() && draftKey == key) {
@@ -303,6 +310,19 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
     fun selectDraftTags(tags: List<String>) {
         val server = parseDraft() ?: return
         updateAddress(server.withTags(tags))
+    }
+
+    suspend fun listDraftSources(): List<AppSource> {
+        val server = PicHubConnection.parse(draftAddress)
+        val token = draftKey.trim()
+        if (!canChooseTags) throw PicHubException("请先填写 App 密钥")
+        return client.listSources(server, token)
+    }
+
+    fun selectDraftSources(sourceIds: Set<Long>) {
+        if (draftOptions.sourceIds == sourceIds) return
+        draftOptions = draftOptions.copy(sourceIds = sourceIds)
+        clearTest()
     }
 
     fun updateSaveTree(tree: Uri?) {
@@ -335,6 +355,7 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
         val testingFeedback = draftFeedbackEnabled
         val checkedKey = if (testingFeedback) draftKey.trim() else ""
         val testDirection = server.pictureDirection(direction ?: PictureDirection.Vertical)
+        val testSources = draftOptions.sourceIds
         clearTest()
         testing = true
         testJob = viewModelScope.launch {
@@ -342,7 +363,7 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
             try {
                 val results = mutableListOf<String>()
                 try {
-                    val preview = client.getPicture(server, testDirection, file)
+                    val preview = client.getPicture(server, testDirection, file, testSources)
                     results.add("取图正常")
                     if (testingFeedback && preview.id == null) {
                         results.add("这次响应没有图片 ID，请检查服务端缓存代理模式")
@@ -409,7 +430,12 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
             showSettingsError("无法保存设置，请重试")
             return
         }
+        val sourceScopeChanged = viewerOptions.sourceIds != draftOptions.sourceIds
         viewerOptions = draftOptions
+        if (sourceScopeChanged) {
+            clearPictures()
+            displayedScope = null
+        }
         if (previousTree != nextTree) {
             latest = latest?.copy(saved = false)
             previous = previous?.copy(saved = false)
@@ -481,8 +507,12 @@ internal class ViewerModel(application: Application) : AndroidViewModel(applicat
         super.onCleared()
     }
 
-    private data class PictureRequest(val server: PicHubConnection, val direction: PictureDirection?) {
-        val url: HttpUrl = server.nextImage(direction)
+    private data class PictureRequest(
+        val server: PicHubConnection,
+        val direction: PictureDirection?,
+        val sourceIds: Set<Long>
+    ) {
+        val url: HttpUrl = server.nextImage(direction, sourceIds)
     }
 
     private class PictureLoad(val url: HttpUrl, val file: File, val result: Deferred<Result<Picture>>) {

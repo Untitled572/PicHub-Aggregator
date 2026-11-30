@@ -98,6 +98,22 @@ class PicHubConnectionTest {
     }
 
     @Test
+    fun sourceFiltersAndCategoryAppearWhereExpected() {
+        val base = PicHubConnection.parse("https://example.org")
+        val defaultRequest = base.nextImage(PictureDirection.Vertical)
+        assertEquals(null, defaultRequest.queryParameter("source_ids"))
+        assertEquals("/random", pictureRequestPath(defaultRequest))
+
+        val horizontal = PicHubConnection.parse(base.withTags(listOf("horizontal")))
+        val filtered = horizontal.nextImage(PictureDirection.Horizontal, setOf(17, 3))
+        assertEquals("3,17", filtered.queryParameter("source_ids"))
+        assertEquals("/random?category=horizontal", pictureRequestPath(filtered))
+
+        val named = PicHubConnection.parse("https://example.org/e/wallpaper?category=horizontal,vertical")
+        assertEquals("/e/wallpaper?category=horizontal%2Cvertical", pictureRequestPath(named.nextImage(null)))
+    }
+
+    @Test
     fun retryAfterAcceptsSecondsAndHttpDate() {
         val now = java.time.Instant.parse("2026-11-20T08:00:00Z").toEpochMilli()
         assertEquals(3_000L, retryAfterMillis("3", now))

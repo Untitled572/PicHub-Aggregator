@@ -40,6 +40,11 @@ const (
 	minPoolPerSource = 1
 )
 
+var (
+	ErrSelectedSourcesUnavailable = errors.New("勾选的图源没有符合当前标签和方向的图片")
+	ErrDebugSourceNotSelected     = errors.New("服务端正在调试未勾选的图源")
+)
+
 type Engine struct {
 	modeMu       sync.RWMutex
 	modeSwitchMu sync.Mutex
@@ -103,6 +108,7 @@ func NewEngine(st *store.Store, pc *ProxyCache, imgStore *ImageStore, proxyCfg *
 }
 
 type Result struct {
+	ArtistName      string   `json:"artist_name,omitempty"`
 	Debug           bool     `json:"debug,omitempty"`
 	ImageData       []byte   `json:"-"`
 	ContentType     string   `json:"-"`
@@ -149,7 +155,7 @@ func (e *Engine) RandomImage(category string, format string, orientation string,
 	return e.RandomImageContext(context.Background(), category, format, orientation, clientUA)
 }
 
-func (e *Engine) RandomImageContext(ctx context.Context, category, format, orientation, clientUA string) (*Result, int, error) {
+func (e *Engine) RandomImageContext(ctx context.Context, category, format, orientation, clientUA string, sourceIDs ...int64) (*Result, int, error) {
 	e.modeMu.RLock()
 	defer e.modeMu.RUnlock()
 
@@ -162,13 +168,21 @@ func (e *Engine) RandomImageContext(ctx context.Context, category, format, orien
 		return nil, 0, cause
 	}
 
+	allowedSources := make(map[int64]bool, len(sourceIDs))
+	for _, id := range sourceIDs {
+		allowedSources[id] = true
+	}
+	if e.debugSourceID != 0 && len(allowedSources) > 0 && !allowedSources[e.debugSourceID] {
+		return nil, 0, ErrDebugSourceNotSelected
+	}
+
 	var result *Result
 	var status int
 	var err error
 	if e.debugSourceID != 0 {
 		result, status, err = e.debugImage(ctx, category, format, orientation, clientUA)
 	} else {
-		result, status, err = e.randomImage(ctx, category, format, orientation, clientUA)
+		result, status, err = e.randomImage(ctx, category, format, orientation, clientUA, allowedSources)
 	}
 	if err != nil && errors.Is(context.Cause(mode), ErrDistributionModeChanged) {
 		return nil, 0, ErrDistributionModeChanged
@@ -176,7 +190,7 @@ func (e *Engine) RandomImageContext(ctx context.Context, category, format, orien
 	return result, status, err
 }
 
-func (e *Engine) randomImage(parent context.Context, category, format, orientation, clientUA string) (result *Result, code int, err error) {
+func (e *Engine) randomImage(parent context.Context, category, format, orientation, clientUA string, allowedSources map[int64]bool) (result *Result, code int, err error) {
 	budget, stop := context.WithTimeout(parent, distributionTimeout)
 	defer stop()
 	if err := budget.Err(); err != nil {
@@ -204,21 +218,18 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 		single := len(queryCats) == 1
 		hasExcl := hasExclusiveTag(tags, queryCats)
 		for {
-			switch {
-			case orientation != "" && len(queryCats) > 0:
-				poolResult = e.distPool.PopMatching(func(entry *PoolEntry) bool {
-					return matchRequestCategories(entry.Categories, queryCats, tags, single, hasExcl) &&
-						entry.Orientation == orientation
-				})
-			case orientation != "":
-				poolResult = e.distPool.PopByOrientation(orientation, exclSet)
-			case len(queryCats) > 0:
-				poolResult = e.distPool.PopMatching(func(entry *PoolEntry) bool {
+			poolResult = e.distPool.PopMatching(func(entry *PoolEntry) bool {
+				if len(allowedSources) > 0 && !allowedSources[entry.SourceID] {
+					return false
+				}
+				if orientation != "" && entry.Orientation != orientation {
+					return false
+				}
+				if len(queryCats) > 0 {
 					return matchRequestCategories(entry.Categories, queryCats, tags, single, hasExcl)
-				})
-			default:
-				poolResult = e.distPool.PopAny(exclSet)
-			}
+				}
+				return !entryHasExclusive(entry, exclSet)
+			})
 
 			if poolResult == nil || e.imageStore == nil {
 				break
@@ -262,8 +273,16 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 		return nil, 0, fmt.Errorf("list sources: %w", err)
 	}
 
+	if len(allowedSources) > 0 {
+		sources = slices.DeleteFunc(sources, func(src model.Source) bool {
+			return !allowedSources[src.ID]
+		})
+	}
 	candidates := filterRequestSources(sources, queryCats, tags, orientation)
 	if len(candidates) == 0 {
+		if len(allowedSources) > 0 {
+			return nil, 0, ErrSelectedSourcesUnavailable
+		}
 		return nil, 0, fmt.Errorf("no available sources")
 	}
 
@@ -397,6 +416,7 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 			SourceName:      selected.Name,
 			Categories:      selected.Categories,
 			DistributionRef: ref,
+			ArtistName:      identity.Author(),
 		}
 		if cachedInfo != nil {
 			res.LocalURL = imageURL
@@ -768,6 +788,23 @@ func weightedPickIndex(sources []model.Source) int {
 	return len(sources) - 1
 }
 
+// Only accept author metadata from responses identifying a Curator image and artist.
+func curatorArtistName(body []byte) string {
+	illust := gjson.GetBytes(body, "illust_id")
+	page := gjson.GetBytes(body, "page_index")
+	artist := gjson.GetBytes(body, "artist_id")
+	name := gjson.GetBytes(body, "artist_name")
+	if illust.Type != gjson.String || illust.Int() <= 0 || page.Type != gjson.Number || page.Int() < 0 ||
+		artist.Type != gjson.String || artist.Int() <= 0 || name.Type != gjson.String {
+		return ""
+	}
+	value := strings.Join(strings.Fields(name.String()), " ")
+	if len(value) > 512 {
+		return ""
+	}
+	return value
+}
+
 func (e *Engine) extractImageURL(resp *http.Response, src model.Source) (string, *store.CuratorImageIdentity, error) {
 	reqURL := src.URL
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -816,7 +853,16 @@ func (e *Engine) extractImageURL(resp *http.Response, src model.Source) (string,
 			path = "url"
 		}
 		result := gjson.GetBytes(body, path)
-		if identity != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && gjson.ValidBytes(body) {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && origin != "" && origin == store.CuratorFeedbackOrigin(reqURL) && gjson.ValidBytes(body) {
+			author := curatorArtistName(body)
+			if identity == nil && author != "" {
+				identity = &store.CuratorImageIdentity{}
+			}
+			if identity != nil {
+				identity.ArtistName = author
+			}
+		}
+		if identity != nil && identity.Origin != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 && gjson.ValidBytes(body) {
 			illust, page := gjson.GetBytes(body, "illust_id"), gjson.GetBytes(body, "page_index")
 			illustID, illustErr := strconv.ParseInt(illust.String(), 10, 64)
 			pageIndex, pageErr := strconv.Atoi(page.Raw)
@@ -1319,6 +1365,7 @@ func (e *Engine) fetchPrefetch(parent context.Context, selected model.Source, ti
 		}
 		return &Result{
 			URL:         origURL,
+			ArtistName:  identity.Author(),
 			LocalURL:    "/images/" + cached.FileID,
 			SourceName:  selected.Name,
 			SourceID:    selected.ID,
@@ -1341,6 +1388,7 @@ func poolEntryFromResult(res *Result) *PoolEntry {
 	return &PoolEntry{
 		FileID:      res.FileID,
 		SourceName:  res.SourceName,
+		ArtistName:  res.ArtistName,
 		SourceID:    res.SourceID,
 		Categories:  res.Categories,
 		Orientation: res.Orientation,

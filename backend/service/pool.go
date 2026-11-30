@@ -23,6 +23,7 @@ func splitCategory(category string) []string {
 }
 
 type PoolEntry struct {
+	ArtistName  string
 	FileID      string
 	SourceName  string
 	SourceID    int64
@@ -45,25 +46,6 @@ func NewDistributionPool() *DistributionPool {
 	}
 }
 
-func (p *DistributionPool) PopByOrientation(orientation string, exclusive map[string]bool) *Result {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if len(p.items) == 0 {
-		return nil
-	}
-
-	for i, entry := range p.items {
-		if entry.Orientation != orientation || entryHasExclusive(entry, exclusive) {
-			continue
-		}
-		res := entryToResult(entry)
-		p.items = append(p.items[:i], p.items[i+1:]...)
-		return res
-	}
-	return nil
-}
-
 func (p *DistributionPool) PopMatching(matchFn func(entry *PoolEntry) bool) *Result {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -74,21 +56,6 @@ func (p *DistributionPool) PopMatching(matchFn func(entry *PoolEntry) bool) *Res
 			p.items = append(p.items[:i], p.items[i+1:]...)
 			return res
 		}
-	}
-	return nil
-}
-
-func (p *DistributionPool) PopAny(exclusive map[string]bool) *Result {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	for i, entry := range p.items {
-		if entryHasExclusive(entry, exclusive) {
-			continue
-		}
-		res := entryToResult(entry)
-		p.items = append(p.items[:i], p.items[i+1:]...)
-		return res
 	}
 	return nil
 }
@@ -185,6 +152,7 @@ func entryToResult(entry *PoolEntry) *Result {
 		URL:         "",
 		LocalURL:    "/images/" + entry.FileID,
 		SourceName:  entry.SourceName,
+		ArtistName:  entry.ArtistName,
 		SourceID:    entry.SourceID,
 		Categories:  entry.Categories,
 		Orientation: entry.Orientation,

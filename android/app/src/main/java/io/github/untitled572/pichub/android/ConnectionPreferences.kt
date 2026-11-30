@@ -16,7 +16,8 @@ import javax.crypto.spec.GCMParameterSpec
 internal data class ViewerOptions(
     val saveTree: Uri? = null,
     val fillScreen: Boolean = false,
-    val showDetails: Boolean = false
+    val showDetails: Boolean = false,
+    val sourceIds: Set<Long> = emptySet()
 )
 
 internal class ConnectionPreferences(context: Context) {
@@ -28,7 +29,8 @@ internal class ConnectionPreferences(context: Context) {
         saveTree = preferences.getString("save_tree", null)?.let(Uri::parse)
             ?.takeIf { it.scheme == "content" && DocumentsContract.isTreeUri(it) },
         fillScreen = preferences.getBoolean("fill_screen", false),
-        showDetails = preferences.getBoolean("show_details", false)
+        showDetails = preferences.getBoolean("show_details", false),
+        sourceIds = preferences.getStringSet("source_ids", emptySet()).orEmpty().mapNotNull { it.toLongOrNull() }.toSet()
     )
 
     fun loadKey(): String {
@@ -56,6 +58,7 @@ internal class ConnectionPreferences(context: Context) {
             putString("save_tree", options.saveTree?.toString())
             putBoolean("fill_screen", options.fillScreen)
             putBoolean("show_details", options.showDetails)
+            putStringSet("source_ids", options.sourceIds.map(Long::toString).toSet())
         }
     }
 

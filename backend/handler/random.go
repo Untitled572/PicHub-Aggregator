@@ -77,11 +77,31 @@ func (h *Handler) serveRandom(c *gin.Context, category string) {
 	if c.GetHeader("X-PicHub-Debug-Image") == "true" {
 		ctx = service.WithDebugImageResponse(ctx)
 	}
-	result, statusCode, err := h.engine.RandomImageContext(ctx, category, format, orientation, clientUA)
+	var sourceIDs []int64
+	if rawIDs := c.Query("source_ids"); rawIDs != "" {
+		if len(rawIDs) > 8192 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "图源列表过长"})
+			return
+		}
+		for _, rawID := range strings.Split(rawIDs, ",") {
+			id, err := strconv.ParseInt(rawID, 10, 64)
+			if err != nil || id <= 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "图源 ID 无效"})
+				return
+			}
+			sourceIDs = append(sourceIDs, id)
+		}
+		c.Header("X-PicHub-Source-Filter", "applied")
+	}
+	result, statusCode, err := h.engine.RandomImageContext(ctx, category, format, orientation, clientUA, sourceIDs...)
 	if err != nil {
 		logger.Error("[%s] distribution failed: %v", c.GetString(string(ctxkey.RequestID)), err)
 		if errors.Is(err, service.ErrDistributionModeChanged) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error(), "code": "distribution_mode_changed"})
+			return
+		}
+		if errors.Is(err, service.ErrSelectedSourcesUnavailable) || errors.Is(err, service.ErrDebugSourceNotSelected) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error(), "code": "source_filter_unavailable"})
 			return
 		}
 		var debugErr *service.DebugFetchError
@@ -107,7 +127,7 @@ func (h *Handler) serveRandom(c *gin.Context, category string) {
 		c.Header("X-PicHub-Debug", "true")
 		if len(result.ImageData) > 0 {
 			if c.GetHeader("X-PicHub-Debug-Image") == "true" {
-				metadata, err := json.Marshal(gin.H{"source": result.SourceName, "categories": result.Categories})
+				metadata, err := json.Marshal(gin.H{"source": result.SourceName, "categories": result.Categories, "artist_name": result.ArtistName})
 				if err == nil && len(metadata) <= 4096 {
 					c.Header("X-PicHub-Debug-Metadata", base64.RawURLEncoding.EncodeToString(metadata))
 				}
