@@ -226,6 +226,12 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 					return false
 				}
 				if len(queryCats) > 0 {
+					// Existing stock from a mislabeled square branch can still be
+					// distributed when the request also selects its actual direction.
+					if hasCategory(entry.Categories, "square") && entry.Orientation != "square" &&
+						!hasCategory(queryCats, entry.Orientation) {
+						return false
+					}
 					return matchRequestCategories(entry.Categories, queryCats, tags, single, hasExcl)
 				}
 				return !entryHasExclusive(entry, exclSet)
@@ -374,7 +380,7 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 			cachedInfo = cached
 
 			if checkOrientation != "" {
-				imgOrient := GetOrientation(cached.Width, cached.Height)
+				imgOrient := cached.Orientation
 				if imgOrient != checkOrientation {
 					logger.System("orientation mismatch for %s: got %s, wanted %s", selected.Name, imgOrient, orientation)
 					continue
@@ -391,9 +397,10 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 			}
 		}
 
-		if cachedInfo == nil && hasCategory(queryCats, "adaptive") && checkOrientation != "" && !hasDirectionTag(selected.Categories) {
+		if cachedInfo == nil && (checkOrientation == "square" ||
+			(hasCategory(queryCats, "adaptive") && checkOrientation != "" && !hasDirectionTag(selected.Categories))) {
 			if err := checkRemoteOrientationContext(budget, selected, imageURL, checkOrientation, clientUA, min(timeout, time.Until(attemptDeadline)), e.httpClient); err != nil {
-				logger.System("adaptive image rejected for %s: %v", selected.Name, err)
+				logger.System("image orientation rejected for %s: %v", selected.Name, err)
 				continue
 			}
 		}
@@ -533,7 +540,7 @@ func isExclusiveTag(id string, tags []model.Tag) bool {
 }
 
 func isUncategorized(cats []string) bool {
-	return len(cats) == 1 && cats[0] == "__uncategorized__"
+	return len(cats) == 0 || (len(cats) == 1 && cats[0] == "__uncategorized__")
 }
 
 func matchCategories(srcCats []string, queryCats []string, tags []model.Tag, single, hasExcl bool) bool {
@@ -542,6 +549,9 @@ func matchCategories(srcCats []string, queryCats []string, tags []model.Tag, sin
 	}
 
 	if isUncategorized(srcCats) {
+		if hasCategory(queryCats, "__uncategorized__") {
+			return true
+		}
 		if single {
 			return false
 		}

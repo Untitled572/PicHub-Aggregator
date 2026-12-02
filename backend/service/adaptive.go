@@ -17,26 +17,22 @@ func hasDirectionTag(cats []string) bool {
 
 // Adaptive is a request policy, rather than a required source category.
 func filterRequestSources(sources []model.Source, cats []string, tags []model.Tag, orientation string) []model.Source {
-	selectionCats := cats
-	if hasCategory(cats, "adaptive") {
-		selectionCats = nil
-		for _, cat := range cats {
-			if cat != "adaptive" {
-				selectionCats = append(selectionCats, cat)
-			}
+	if len(cats) == 0 {
+		return excludeExclusiveSources(filterSources(sources, nil, tags), tags)
+	}
+	if !hasCategory(cats, "adaptive") {
+		return filterSources(sources, cats, tags)
+	}
+	candidates := filterSources(sources, nil, tags)
+	allowed := candidates[:0]
+	single, hasExcl := len(cats) == 1, hasExclusiveTag(tags, cats)
+	for _, src := range candidates {
+		if matchRequestCategories(src.Categories, cats, tags, single, hasExcl) {
+			allowed = append(allowed, src)
 		}
 	}
-	candidates := filterSources(sources, selectionCats, tags)
-	if hasCategory(cats, "adaptive") {
-		allowed := candidates[:0]
-		for _, src := range candidates {
-			if matchRequestCategories(src.Categories, cats, tags, len(cats) == 1, hasExclusiveTag(tags, cats)) {
-				allowed = append(allowed, src)
-			}
-		}
-		candidates = allowed
-	}
-	if !hasCategory(cats, "adaptive") || orientation == "" {
+	candidates = allowed
+	if !single || orientation == "" {
 		return candidates
 	}
 	native := make(map[int64]bool)
@@ -68,23 +64,28 @@ func resolveRequestOrientation(cats []string, orientation, ua string) (direction
 	if orientation != "" {
 		return orientation, true
 	}
-	horizontal := hasCategory(cats, "horizontal")
-	vertical := hasCategory(cats, "vertical")
-	switch {
-	case horizontal && vertical:
-		return "", false
-	case horizontal:
-		return "horizontal", true
-	case vertical:
-		return "vertical", true
-	case len(cats) == 0 || hasCategory(cats, "adaptive"):
-		return detectOrientationFromUA(ua), false
-	default:
-		return "", false
+	for _, candidate := range []string{"horizontal", "vertical", "square"} {
+		if !hasCategory(cats, candidate) {
+			continue
+		}
+		if direction != "" {
+			return "", false
+		}
+		direction = candidate
 	}
+	if direction != "" {
+		return direction, true
+	}
+	if len(cats) == 0 || hasCategory(cats, "adaptive") {
+		return detectOrientationFromUA(ua), false
+	}
+	return "", false
 }
 
 func requestOrientation(src model.Source, cats []string, orientation string, explicit bool) string {
+	if hasCategory(src.Categories, "square") && hasCategory(cats, "square") && orientation == "" {
+		return "square"
+	}
 	if !explicit && hasCategory(cats, "adaptive") && hasCategory(src.Categories, "adaptive") {
 		return "" // The source handles the forwarded UA itself.
 	}
@@ -133,7 +134,7 @@ func checkRemoteOrientationContext(parent context.Context, src model.Source, tar
 }
 
 func matchRequestCategories(srcCats, queryCats []string, tags []model.Tag, single, hasExcl bool) bool {
-	if hasCategory(queryCats, "adaptive") {
+	if hasCategory(queryCats, "adaptive") && !hasCategory(srcCats, "adaptive") {
 		var rest []string
 		for _, cat := range queryCats {
 			if cat != "adaptive" {

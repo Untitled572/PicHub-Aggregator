@@ -4,9 +4,18 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.InetAddress
 
-internal enum class PictureDirection(val parameter: String) {
-    Horizontal("horizontal"),
-    Vertical("vertical")
+internal enum class PictureDirection(val parameter: String, val label: String) {
+    Horizontal("horizontal", "横图"),
+    Vertical("vertical", "竖图"),
+    Square("square", "方图");
+
+    companion object {
+        fun fromDimensions(width: Int, height: Int): PictureDirection = when {
+            width.toLong() * 10 > height.toLong() * 11 -> Horizontal
+            height.toLong() * 10 > width.toLong() * 11 -> Vertical
+            else -> Square
+        }
+    }
 }
 
 internal class PicHubConnection private constructor(

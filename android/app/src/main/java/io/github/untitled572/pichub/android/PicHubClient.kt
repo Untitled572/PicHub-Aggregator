@@ -211,15 +211,10 @@ internal class PicHubClient {
         } catch (_: IOException) {
             throw PictureFailure("图片解码失败，请刷新后重试")
         }
-        val actual = when {
-            bitmap.width > bitmap.height -> PictureDirection.Horizontal
-            bitmap.height > bitmap.width -> PictureDirection.Vertical
-            else -> null
-        }
+        val actual = PictureDirection.fromDimensions(width, height)
         if (direction != null && actual != direction) {
             bitmap.recycle()
-            val expected = if (direction == PictureDirection.Horizontal) "横图" else "竖图"
-            throw PictureFailure("图片方向不匹配：当前请求$expected，图源返回了其他方向的图片")
+            throw PictureFailure("图片方向不匹配：当前请求${direction.label}，图源返回了${actual.label}")
         }
         return Picture(
             id = metadata.id,

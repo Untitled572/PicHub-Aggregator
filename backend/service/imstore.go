@@ -133,6 +133,11 @@ func (is *ImageStore) downloadAndStore(ctx context.Context, imageURL, sourceURL 
 		return nil, fmt.Errorf("%w: %s", errImageBelowMinimum, settings.MinResolution)
 	}
 
+	orientation := GetOrientation(cfg.Width, cfg.Height)
+	if pooled && hasCategory(categories, "square") && orientation != "square" {
+		return nil, fmt.Errorf("方图分支返回了 %dx%d 的图片", cfg.Width, cfg.Height)
+	}
+
 	fileID := generateFileID()
 	ext := getExtension(format, resp.Header.Get("Content-Type"))
 	filename := fileID + ext
@@ -173,7 +178,6 @@ func (is *ImageStore) downloadAndStore(ctx context.Context, imageURL, sourceURL 
 		return nil, fmt.Errorf("%w: publish image file: %w", errImageCacheStorage, err)
 	}
 
-	orientation := GetOrientation(cfg.Width, cfg.Height)
 	catsJSON := encodeStringSlice(categories)
 	imgID, err := is.store.InsertImageWithCuratorIdentity(fileID, imageURL, sourceID, sourceName, cfg.Width, cfg.Height, format, int64(len(data)), catsJSON, orientation, pooled, identity)
 	if err != nil {
@@ -523,10 +527,10 @@ func (is *ImageStore) CountSourceCachedFiles(sourceID int64) int {
 }
 
 func GetOrientation(width, height int) string {
-	if width > height {
+	if int64(width)*10 > int64(height)*11 {
 		return "horizontal"
 	}
-	if height > width {
+	if int64(height)*10 > int64(width)*11 {
 		return "vertical"
 	}
 	return "square"

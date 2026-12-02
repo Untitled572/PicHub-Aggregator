@@ -83,7 +83,7 @@ class PicHubConnectionTest {
     @Test
     fun mixedDirectionsAndCustomTagsDoNotForceTheScreenDirection() {
         val server = PicHubConnection.parse("https://example.org/e/wallpaper?orientation=vertical")
-        val tags = listOf(listOf("horizontal", "vertical"), listOf("anime"), listOf("square"))
+        val tags = listOf(listOf("horizontal", "vertical"), listOf("horizontal", "square"), listOf("anime"))
         for (tagSet in tags) {
             val configured = PicHubConnection.parse(server.withTags(tagSet))
             for (screen in PictureDirection.entries) {
@@ -95,6 +95,18 @@ class PicHubConnectionTest {
                 assertEquals("/e/wallpaper", request.encodedPath)
             }
         }
+    }
+
+    @Test
+    fun squareUsesTheSameThresholdAsTheServer() {
+        val square = PicHubConnection.parse("https://example.org/random?category=square")
+        val direction = square.pictureDirection(PictureDirection.Vertical)
+        assertEquals(PictureDirection.Square, direction)
+        assertEquals("square", square.nextImage(direction).queryParameter("orientation"))
+        assertEquals(PictureDirection.Square, PictureDirection.fromDimensions(1024, 981))
+        assertEquals(PictureDirection.Square, PictureDirection.fromDimensions(100, 110))
+        assertEquals(PictureDirection.Horizontal, PictureDirection.fromDimensions(111, 100))
+        assertEquals(PictureDirection.Vertical, PictureDirection.fromDimensions(100, 111))
     }
 
     @Test

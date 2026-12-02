@@ -3,12 +3,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"github.com/pichub/backend/model"
 	"image"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +73,115 @@ func TestAdaptiveSelectionAndIsolation(t *testing.T) {
 	// Prefetch retains literal tag selection and does not multiply health samples.
 	if matchCategories(nil, []string{"adaptive"}, tags, true, false) {
 		t.Fatal("prefetch semantics changed")
+	}
+}
+
+func TestAllTagsIncludeUntaggedAndNativeAdaptive(t *testing.T) {
+	tags := []model.Tag{{ID: "r18", Exclusive: true}, {ID: "square", Exclusive: true}}
+	sources := []model.Source{
+		{ID: 1, URL: "https://example.test", Enabled: true},
+		{ID: 2, URL: "https://example.test", Enabled: true, Categories: []string{"adaptive"}},
+		{ID: 3, URL: "https://example.test", Enabled: true, Categories: []string{"adaptive", "r18"}},
+		{ID: 4, URL: "https://example.test", Enabled: true, Categories: []string{"square", "r18"}},
+		{ID: 5, URL: "https://example.test", Enabled: true, Categories: []string{"horizontal"}},
+	}
+	all := []string{"horizontal", "vertical", "adaptive", "r18", "square", "__uncategorized__"}
+	for _, tc := range []struct {
+		name string
+		cats []string
+		want []int64
+	}{
+		{"all", all, []int64{1, 2, 3, 4, 5}},
+		{"without r18", []string{"horizontal", "vertical", "adaptive", "square", "__uncategorized__"}, []int64{1, 2, 5}},
+		{"without untagged", []string{"horizontal", "vertical", "adaptive", "r18", "square"}, []int64{2, 3, 4, 5}},
+		{"only untagged", []string{"__uncategorized__"}, []int64{1}},
+		{"no effective categories", nil, []int64{1, 2, 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidates := filterRequestSources(sources, tc.cats, tags, "")
+			if len(candidates) != len(tc.want) {
+				t.Fatalf("live candidates: %+v, want IDs %v", candidates, tc.want)
+			}
+			for n, id := range tc.want {
+				if candidates[n].ID != id {
+					t.Fatalf("live candidate ID %d, want %d", candidates[n].ID, id)
+				}
+			}
+			if len(tc.cats) == 0 {
+				return
+			}
+			for _, src := range sources {
+				matched := matchRequestCategories(src.Categories, tc.cats, tags, len(tc.cats) == 1, hasExclusiveTag(tags, tc.cats))
+				want := slices.Contains(tc.want, src.ID)
+				if matched != want {
+					t.Fatalf("pool categories %v: matched=%v want %v", src.Categories, matched, want)
+				}
+			}
+		})
+	}
+}
+
+func TestSquareDistributionUsesMeasuredSizes(t *testing.T) {
+	st, images, dbPath, _ := newTestImageStore(t)
+	if err := st.UpdateTags([]model.Tag{{ID: "square", Name: "方图", Exclusive: true}}); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ProxyMode = true
+	if err := st.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		width := 110
+		if r.URL.Path == "/wide" {
+			width = 111
+		}
+		w.Header().Set("Content-Type", "image/png")
+		if err := png.Encode(w, image.NewRGBA(image.Rect(0, 0, width, 100))); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	src := addHealthSource(t, st, model.Source{Name: "square", URL: srv.URL, Enabled: true, Weight: 1, Categories: []string{"square"}})
+	e := &Engine{store: st, imageStore: images, httpClient: srv.Client(), distPool: NewDistributionPool(),
+		demandTracker: NewDemandTracker(), sourceDemand: NewSourceDemandTracker()}
+	ctx := context.Background()
+	img, err := images.DownloadAndStore(srv.URL, src.URL, src.ID, src.Name, src.Categories, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce the orientation stored by the old width > height rule.
+	legacyDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyDB.Close()
+	if _, err := legacyDB.Exec("UPDATE images SET orientation='horizontal' WHERE id=?", img.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.restorePrefetchPool(); err != nil {
+		t.Fatal(err)
+	}
+	pooled, _, err := e.RandomImageContext(ctx, "square", "json", "", "Android Mobile")
+	if err != nil || pooled.FileID != img.FileID || pooled.Orientation != "square" {
+		t.Fatalf("restored square: %+v, %v", pooled, err)
+	}
+	live, _, err := e.RandomImageContext(ctx, "square", "json", "", "Android Mobile")
+	if err != nil || live.FileID == pooled.FileID || live.Orientation != "square" {
+		t.Fatalf("live square: %+v, %v", live, err)
+	}
+	src.URL = srv.URL + "/wide"
+	if err := st.UpdateSource(&src); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.RandomImageContext(ctx, "square", "json", "", "Android Mobile"); err == nil {
+		t.Fatal("square request accepted dimensions beyond the threshold")
+	}
+	if _, err := images.DownloadAndStore(src.URL, src.URL, src.ID, src.Name, src.Categories, nil, true); err == nil {
+		t.Fatal("square prefetch accepted dimensions beyond the threshold")
 	}
 }
 
