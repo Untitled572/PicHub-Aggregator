@@ -978,6 +978,8 @@ func (e *Engine) recordCacheHealth(result HealthResult) {
 type prefetchChoice struct {
 	candidates []model.Source
 	tag        string
+	target     int
+	isReserve  bool
 }
 
 type prefetchBatch struct {
@@ -1055,14 +1057,20 @@ func (e *Engine) planPrefetch(now time.Time) *prefetchBatch {
 		if len(jobs) >= slots {
 			return false
 		}
-		for _, choice := range choices {
-			selected, ok := e.pickPrefetchSourceBalanced(choice.candidates, sourceCounts, caps, sourceTagCounts, choice.tag, reservations[choice.tag], now, eligible, relaxed)
-			if !ok {
-				continue
+		for _, enforceBalance := range []bool{true, false} {
+			for _, choice := range choices {
+				reserve := 0
+				if choice.isReserve {
+					reserve = reservations[choice.tag]
+				}
+				selected, ok := e.pickPrefetchSourceBalanced(choice.candidates, sourceCounts, caps, sourceTagCounts, choice.tag, reserve, choice.target, now, eligible, relaxed, enforceBalance)
+				if !ok {
+					continue
+				}
+				e.reservePrefetchSource(selected, now)
+				jobs = append(jobs, selected)
+				return true
 			}
-			e.reservePrefetchSource(selected, now)
-			jobs = append(jobs, selected)
-			return true
 		}
 		return false
 	}
@@ -1118,17 +1126,29 @@ func (e *Engine) prefetchChoices(sources []model.Source, tags []model.Tag, setti
 				break
 			}
 			missing += reserve - shelf.count
-			choices = append(choices, prefetchChoice{shelf.candidates, shelf.id})
+			choices = append(choices, prefetchChoice{candidates: shelf.candidates, tag: shelf.id, target: reserve, isReserve: true})
 		}
 	}
 	if e.distPool.Size()+missing >= settings.PoolSize {
 		return choices, reservations
 	}
 	plan := ensureBoundTagCoverage(e.demandTracker.GetAllocationPlan(settings.PoolSize, stock), settings.BoundTags, stock)
+	var demandShelves []tagStock
 	for _, shelf := range shelves {
-		if plan[shelf.id] > 0 {
-			choices = append(choices, prefetchChoice{candidates: shelf.candidates})
+		if plan[shelf.id] > shelf.count {
+			demandShelves = append(demandShelves, shelf)
 		}
+	}
+	sort.Slice(demandShelves, func(i, j int) bool {
+		di := plan[demandShelves[i].id] - demandShelves[i].count
+		dj := plan[demandShelves[j].id] - demandShelves[j].count
+		if di != dj {
+			return di > dj
+		}
+		return demandShelves[i].id < demandShelves[j].id
+	})
+	for _, shelf := range demandShelves {
+		choices = append(choices, prefetchChoice{candidates: shelf.candidates, tag: shelf.id, target: plan[shelf.id]})
 	}
 	choices = append(choices, prefetchChoice{candidates: excludeExclusiveSources(filterSources(sources, nil, tags), tags)})
 	return choices, reservations
@@ -1361,23 +1381,22 @@ func (e *Engine) TrimPool(limit int) {
 
 // pickPrefetchSource and reservePrefetchSource run under replenishMu.
 func (e *Engine) pickPrefetchSource(candidates []model.Source, sourceCounts, caps map[int64]int, reserve int, now time.Time, eligible func(model.Source) bool) (model.Source, bool) {
-	return e.pickPrefetchSourceBalanced(candidates, sourceCounts, caps, nil, "", reserve, now, eligible, false)
+	return e.pickPrefetchSourceBalanced(candidates, sourceCounts, caps, nil, "", reserve, reserve, now, eligible, false, false)
 }
 
-func (e *Engine) pickPrefetchSourceBalanced(candidates []model.Source, sourceCounts, caps map[int64]int, sourceTagCounts map[int64]map[string]int, tag string, reserve int, now time.Time, eligible func(model.Source) bool, relaxed bool) (model.Source, bool) {
-	distinctSources := make(map[int64]struct{})
-	if reserve > 0 && tag != "" {
+func (e *Engine) pickPrefetchSourceBalanced(candidates []model.Source, sourceCounts, caps map[int64]int, sourceTagCounts map[int64]map[string]int, tag string, reserve, target int, now time.Time, eligible func(model.Source) bool, relaxed, enforceBalance bool) (model.Source, bool) {
+	tagSourceCap := 0
+	if enforceBalance && tag != "" && target > 0 {
+		distinctSources := make(map[int64]struct{})
 		for _, src := range candidates {
 			distinctSources[src.ID] = struct{}{}
 		}
-	}
-	tagSourceCap := 0
-	if len(distinctSources) > 1 {
-		tagSourceCap = max(2, (reserve+len(distinctSources)-1)/len(distinctSources))
+		if len(distinctSources) > 1 {
+			tagSourceCap = max(2, (target+len(distinctSources)-1)/len(distinctSources))
+		}
 	}
 
 	var filtered []model.Source
-	var balanced []model.Source
 	for _, src := range candidates {
 		if !eligible(src) || e.prefetchInFlight[src.ID] {
 			continue
@@ -1401,13 +1420,10 @@ func (e *Engine) pickPrefetchSourceBalanced(candidates []model.Source, sourceCou
 		if cooling {
 			continue
 		}
-		filtered = append(filtered, src)
-		if tagSourceCap > 0 && sourceTagCounts[src.ID][tag] < tagSourceCap {
-			balanced = append(balanced, src)
+		if tagSourceCap > 0 && sourceTagCounts[src.ID][tag] >= tagSourceCap {
+			continue
 		}
-	}
-	if len(balanced) > 0 {
-		return weightedPick(balanced), true
+		filtered = append(filtered, src)
 	}
 	if len(filtered) == 0 {
 		return model.Source{}, false

@@ -272,3 +272,161 @@ func TestPurgeSourcePoolAndTrimPool(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+func TestDemandRefillSkipsSatisfiedExclusiveSquareTag(t *testing.T) {
+	st, images, _, _ := newTestImageStore(t)
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ProxyMode, settings.PoolSize, settings.MinResolution = true, 100, "0"
+	if err := st.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateTags([]model.Tag{
+		{ID: "horizontal", Name: "横屏", System: true},
+		{ID: "vertical", Name: "竖屏", System: true},
+		{ID: "square", Name: "方图", Exclusive: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		width, height := 4, 2
+		switch r.URL.Query().Get("o") {
+		case "v":
+			width, height = 2, 4
+		case "s":
+			width, height = 4, 4
+		}
+		_ = png.Encode(w, image.NewRGBA(image.Rect(0, 0, width, height)))
+	}))
+	defer srv.Close()
+
+	pix := addHealthSource(t, st, model.Source{
+		Name: "pix", URL: srv.URL, Enabled: true, Weight: 50, PrefetchUnlimited: true,
+		Params: []model.QueryParam{
+			{Key: "o", Value: "h", Weight: 50, Categories: []string{"horizontal"}},
+			{Key: "o", Value: "v", Weight: 50, Categories: []string{"vertical"}},
+			{Key: "o", Value: "s", Weight: 50, Categories: []string{"square"}},
+		},
+	})
+	e := &Engine{
+		store: st, imageStore: images, httpClient: srv.Client(),
+		distPool: NewDistributionPool(), demandTracker: NewDemandTracker(), sourceDemand: NewSourceDemandTracker(),
+	}
+
+	// Simulate: square=35 (already >= plan ~33), horizontal=20, vertical=20 (both < plan ~33).
+	for i := 0; i < 35; i++ {
+		e.distPool.Push(&PoolEntry{FileID: "sq-" + string(rune(i+1)), SourceID: 900, Categories: []string{"square"}, Orientation: "square"})
+	}
+	for i := 0; i < 20; i++ {
+		e.distPool.Push(&PoolEntry{FileID: "h-" + string(rune(i+1)), SourceID: 901, Categories: []string{"horizontal"}, Orientation: "horizontal"})
+		e.distPool.Push(&PoolEntry{FileID: "v-" + string(rune(i+1)), SourceID: 902, Categories: []string{"vertical"}, Orientation: "vertical"})
+	}
+	// Multi-tag demand includes square, horizontal, vertical equally (~33 each).
+	e.demandTracker.RecordRequest([]string{"horizontal", "vertical", "square"}, true)
+
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		e.replenishPoolAt(now.Add(time.Duration(i) * 2 * time.Second))
+	}
+	counts := e.distPool.SourceTagCounts([]model.Tag{
+		{ID: "horizontal", System: true},
+		{ID: "vertical", System: true},
+		{ID: "square", Exclusive: true},
+	})
+	if counts[pix.ID]["square"] != 0 {
+		t.Fatalf("satisfied square tag should not intercept refill: got %+v", counts[pix.ID])
+	}
+	if counts[pix.ID]["horizontal"]+counts[pix.ID]["vertical"] == 0 {
+		t.Fatalf("expected horizontal/vertical refill for pix, got %+v", counts[pix.ID])
+	}
+}
+
+func TestUnlimitedMultiBranchBalancesSquareR18AndDirections(t *testing.T) {
+	st, images, _, _ := newTestImageStore(t)
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ProxyMode, settings.PoolSize, settings.MinResolution = true, 120, "0"
+	if err := st.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	tags := []model.Tag{
+		{ID: "horizontal", Name: "横屏", System: true},
+		{ID: "vertical", Name: "竖屏", System: true},
+		{ID: "square", Name: "方图", Exclusive: true},
+		{ID: "r18", Name: "r18", Exclusive: true},
+	}
+	if err := st.UpdateTags(tags); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		width, height := 4, 2
+		switch r.URL.Query().Get("o") {
+		case "v", "r18":
+			width, height = 2, 4
+		case "s":
+			width, height = 4, 4
+		}
+		_ = png.Encode(w, image.NewRGBA(image.Rect(0, 0, width, height)))
+	}))
+	defer srv.Close()
+
+	pix := addHealthSource(t, st, model.Source{
+		Name: "pix", URL: srv.URL, Enabled: true, Weight: 65, PrefetchUnlimited: true,
+		Params: []model.QueryParam{
+			{Key: "o", Value: "h", Weight: 50, Categories: []string{"horizontal"}},
+			{Key: "o", Value: "v", Weight: 50, Categories: []string{"vertical"}},
+			{Key: "o", Value: "s", Weight: 50, Categories: []string{"square"}},
+			{Key: "o", Value: "r18", Weight: 50, Categories: []string{"r18"}},
+		},
+	})
+	// Add 3 other sources that also provide square and r18 so distinctSources=4.
+	for i := 0; i < 3; i++ {
+		_ = addHealthSource(t, st, model.Source{
+			Name: "other-" + string(rune('a'+i)), URL: srv.URL + "?o=s", Enabled: true, Weight: 50,
+			Params: []model.QueryParam{
+				{Key: "o", Value: "s", Weight: 50, Categories: []string{"square"}},
+				{Key: "o", Value: "r18", Weight: 50, Categories: []string{"r18"}},
+			},
+		})
+	}
+
+	e := &Engine{
+		store: st, imageStore: images, httpClient: srv.Client(),
+		distPool: NewDistributionPool(), demandTracker: NewDemandTracker(), sourceDemand: NewSourceDemandTracker(),
+	}
+
+	// Simulate live state: square=16 (pix already has 8), r18=16 (pix already has 8), horizontal=25, vertical=25.
+	// Multi-tag demand gives plan ~30 each => square/r18 have larger global deficit (14) than h/v (5),
+	// yet pix already reached its per-source share of square/r18 (ceil(30/4)=8) and must refill h/v instead.
+	for i := 0; i < 8; i++ {
+		e.distPool.Push(&PoolEntry{FileID: "ps-" + string(rune(i+1)), SourceID: pix.ID, Categories: []string{"square"}, Orientation: "square"})
+		e.distPool.Push(&PoolEntry{FileID: "os-" + string(rune(i+1)), SourceID: 900, Categories: []string{"square"}, Orientation: "square"})
+		e.distPool.Push(&PoolEntry{FileID: "pr-" + string(rune(i+1)), SourceID: pix.ID, Categories: []string{"r18"}, Orientation: "vertical"})
+		e.distPool.Push(&PoolEntry{FileID: "or-" + string(rune(i+1)), SourceID: 901, Categories: []string{"r18"}, Orientation: "vertical"})
+	}
+	for i := 0; i < 25; i++ {
+		e.distPool.Push(&PoolEntry{FileID: "h-" + string(rune(i+1)), SourceID: 902, Categories: []string{"horizontal"}, Orientation: "horizontal"})
+		e.distPool.Push(&PoolEntry{FileID: "v-" + string(rune(i+1)), SourceID: 903, Categories: []string{"vertical"}, Orientation: "vertical"})
+	}
+	e.demandTracker.RecordRequest([]string{"horizontal", "vertical", "square", "r18"}, true)
+
+	now := time.Now()
+	for i := 0; i < 6; i++ {
+		e.replenishPoolAt(now.Add(time.Duration(i) * 2 * time.Second))
+	}
+	counts := e.distPool.SourceTagCounts(tags)
+	if counts[pix.ID]["square"] != 8 || counts[pix.ID]["r18"] != 8 {
+		t.Fatalf("pix should not over-refill square/r18 when already at its share: %+v", counts[pix.ID])
+	}
+	if counts[pix.ID]["horizontal"]+counts[pix.ID]["vertical"] == 0 {
+		t.Fatalf("pix should refill horizontal/vertical branches: %+v", counts[pix.ID])
+	}
+}
