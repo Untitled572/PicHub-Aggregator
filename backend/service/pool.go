@@ -102,6 +102,81 @@ func (p *DistributionPool) Remove(fileID string) {
 	}
 }
 
+func (p *DistributionPool) RemoveBySource(sourceID int64) []int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var removed []int64
+	kept := p.items[:0]
+	for _, entry := range p.items {
+		if entry.SourceID == sourceID {
+			if entry.ImageID > 0 {
+				removed = append(removed, entry.ImageID)
+			}
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	p.items = kept
+	return removed
+}
+
+func (p *DistributionPool) TrimTo(limit int) []int64 {
+	if limit < 0 {
+		limit = 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.items) <= limit {
+		return nil
+	}
+	drop := len(p.items) - limit
+	removed := make([]int64, 0, drop)
+	for _, entry := range p.items[:drop] {
+		if entry.ImageID > 0 {
+			removed = append(removed, entry.ImageID)
+		}
+	}
+	p.items = append([]*PoolEntry(nil), p.items[drop:]...)
+	return removed
+}
+
+func (p *DistributionPool) SourceTagCounts(tags []model.Tag) map[int64]map[string]int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	counts := make(map[int64]map[string]int)
+	for _, entry := range p.items {
+		for _, cat := range entry.Categories {
+			if !matchesReserve(entry, cat, tags) {
+				continue
+			}
+			byTag := counts[entry.SourceID]
+			if byTag == nil {
+				byTag = make(map[string]int)
+				counts[entry.SourceID] = byTag
+			}
+			byTag[cat]++
+		}
+	}
+	return counts
+}
+
+func (p *DistributionPool) AdaptiveOrientationCounts() (horizontal, vertical int) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, entry := range p.items {
+		if !hasCategory(entry.Categories, "adaptive") {
+			continue
+		}
+		switch entry.Orientation {
+		case "horizontal":
+			horizontal++
+		case "vertical":
+			vertical++
+		}
+	}
+	return horizontal, vertical
+}
+
 func (p *DistributionPool) Size() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

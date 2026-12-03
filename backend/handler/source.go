@@ -151,6 +151,9 @@ func (h *Handler) UpdateSource(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if h.engine != nil {
+		h.engine.PurgeSourcePool(id)
+	}
 	c.JSON(http.StatusOK, src)
 }
 
@@ -172,6 +175,9 @@ func (h *Handler) DeleteSource(c *gin.Context) {
 	if err := h.store.DeleteSource(id); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	if h.engine != nil {
+		h.engine.PurgeSourcePool(id)
 	}
 	c.JSON(http.StatusNoContent, nil)
 }
@@ -200,6 +206,13 @@ func (h *Handler) ToggleSource(c *gin.Context) {
 	if err := h.store.UpdateSource(src); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	if h.engine != nil {
+		if !src.Enabled {
+			h.engine.PurgeSourcePool(id)
+		} else {
+			h.engine.ResetSourcePrefetchBackoff(id)
+		}
 	}
 	c.JSON(http.StatusOK, src)
 }

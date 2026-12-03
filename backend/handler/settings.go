@@ -82,8 +82,15 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if h.proxyConfig != nil {
 		h.proxyConfig.Update(settings.ProxyEnabled, settings.ProxyURL)
 	}
-	if tagsChanged && h.engine != nil {
-		go h.engine.ReplenishPool()
+	if h.engine != nil {
+		if !settings.ProxyMode {
+			h.engine.TrimPool(0)
+		} else if oldSettings != nil && settings.PoolSize < oldSettings.PoolSize {
+			h.engine.TrimPool(settings.PoolSize)
+		}
+		if tagsChanged {
+			go h.engine.ReplenishPool()
+		}
 	}
 	c.JSON(http.StatusOK, settingsResponseWithToken(&settings))
 }

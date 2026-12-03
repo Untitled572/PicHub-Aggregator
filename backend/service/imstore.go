@@ -134,8 +134,10 @@ func (is *ImageStore) downloadAndStore(ctx context.Context, imageURL, sourceURL 
 	}
 
 	orientation := GetOrientation(cfg.Width, cfg.Height)
-	if pooled && hasCategory(categories, "square") && orientation != "square" {
-		return nil, fmt.Errorf("方图分支返回了 %dx%d 的图片", cfg.Width, cfg.Height)
+	if pooled {
+		if expected := expectedPooledOrientation(categories); expected != "" && orientation != expected {
+			return nil, fmt.Errorf("%s 分支返回了 %dx%d（%s）的图片", expected, cfg.Width, cfg.Height, orientation)
+		}
 	}
 
 	fileID := generateFileID()
@@ -524,6 +526,24 @@ func (is *ImageStore) CountSourceCachedFiles(sourceID int64) int {
 		}
 	}
 	return total
+}
+
+func expectedPooledOrientation(categories []string) string {
+	if hasCategory(categories, "adaptive") {
+		return ""
+	}
+	if hasCategory(categories, "square") {
+		return "square"
+	}
+	hasH := hasCategory(categories, "horizontal")
+	hasV := hasCategory(categories, "vertical")
+	if hasH && !hasV {
+		return "horizontal"
+	}
+	if hasV && !hasH {
+		return "vertical"
+	}
+	return ""
 }
 
 func GetOrientation(width, height int) string {

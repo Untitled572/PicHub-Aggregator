@@ -15,13 +15,33 @@ func hasDirectionTag(cats []string) bool {
 	return hasCategory(cats, "horizontal") || hasCategory(cats, "vertical")
 }
 
+func conflictsWithOrientation(cats []string, orientation string) bool {
+	if orientation == "" || hasCategory(cats, orientation) || hasCategory(cats, "adaptive") {
+		return false
+	}
+	return hasCategory(cats, "horizontal") || hasCategory(cats, "vertical") || hasCategory(cats, "square")
+}
+
+func filterByOrientation(candidates []model.Source, orientation string) []model.Source {
+	if orientation == "" {
+		return candidates
+	}
+	kept := candidates[:0]
+	for _, src := range candidates {
+		if !conflictsWithOrientation(src.Categories, orientation) {
+			kept = append(kept, src)
+		}
+	}
+	return kept
+}
+
 // Adaptive is a request policy, rather than a required source category.
 func filterRequestSources(sources []model.Source, cats []string, tags []model.Tag, orientation string) []model.Source {
 	if len(cats) == 0 {
-		return excludeExclusiveSources(filterSources(sources, nil, tags), tags)
+		return filterByOrientation(excludeExclusiveSources(filterSources(sources, nil, tags), tags), orientation)
 	}
 	if !hasCategory(cats, "adaptive") {
-		return filterSources(sources, cats, tags)
+		return filterByOrientation(filterSources(sources, cats, tags), orientation)
 	}
 	candidates := filterSources(sources, nil, tags)
 	allowed := candidates[:0]
@@ -33,7 +53,7 @@ func filterRequestSources(sources []model.Source, cats []string, tags []model.Ta
 	}
 	candidates = allowed
 	if !single || orientation == "" {
-		return candidates
+		return filterByOrientation(candidates, orientation)
 	}
 	native := make(map[int64]bool)
 	directional := make(map[int64]bool)

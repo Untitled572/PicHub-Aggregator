@@ -32,6 +32,10 @@ const (
 	unlimitedPrefetchInterval   = time.Second
 	prefetchSourceInterval      = 10 * time.Second
 	prefetchTagReserve          = 15
+	prefetchDownloadTimeout     = 15 * time.Second
+	maxOrdinaryPrefetchInFlight = 3
+	unlimitedPoolShareNumerator = 3
+	unlimitedPoolShareDenom     = 10
 	distributionTimeout         = 8 * time.Second
 	unlimitedSourceTimeout      = 10 * time.Second
 	distributionDownloadTimeout = 4 * time.Second
@@ -56,11 +60,12 @@ type Engine struct {
 	// Only accessed under replenishMu.
 	nextPrefetch             time.Time
 	lastPrefetch             atomic.Pointer[PrefetchRefill]
-	ordinaryPrefetchInFlight bool
+	ordinaryPrefetchInFlight int
 	prefetchInFlight         map[int64]bool
 	unlimitedPrefetchPace    map[int64]time.Time
 	prefetchCooldown         map[string]time.Time
 	prefetchPace             map[string]time.Time
+	prefetchFailures         map[int64]int
 	debugSourceID            int64
 	debugState               atomic.Pointer[DebugSourceState]
 	debugSwitches            atomic.Int32
@@ -1034,32 +1039,42 @@ func (e *Engine) planPrefetch(now time.Time) *prefetchBatch {
 	}
 	if activeSources > 0 {
 		baseCap := min(maxPoolPerSource, (settings.PoolSize+activeSources-1)/activeSources)
+		unlimitedCap := unlimitedSourceCap(settings.PoolSize)
 		for _, source := range sources {
-			caps[source.ID] = max(baseCap, caps[source.ID])
+			capVal := max(baseCap, caps[source.ID])
+			if source.PrefetchUnlimited {
+				capVal = max(capVal, unlimitedCap)
+			}
+			caps[source.ID] = capVal
 		}
 	}
+	sourceTagCounts := e.distPool.SourceTagCounts(tags)
 	choices, reservations := e.prefetchChoices(sources, tags, settings)
 	var jobs []model.Source
-	addJob := func(eligible func(model.Source) bool) {
+	addJob := func(eligible func(model.Source) bool, relaxed bool) bool {
 		if len(jobs) >= slots {
-			return
+			return false
 		}
 		for _, choice := range choices {
-			selected, ok := e.pickPrefetchSource(choice.candidates, sourceCounts, caps, reservations[choice.tag], now, eligible)
+			selected, ok := e.pickPrefetchSourceBalanced(choice.candidates, sourceCounts, caps, sourceTagCounts, choice.tag, reservations[choice.tag], now, eligible, relaxed)
 			if !ok {
 				continue
 			}
 			e.reservePrefetchSource(selected, now)
 			jobs = append(jobs, selected)
-			return
+			return true
 		}
+		return false
 	}
-	if !e.ordinaryPrefetchInFlight && !now.Before(e.nextPrefetch) {
-		addJob(func(src model.Source) bool { return !src.PrefetchUnlimited })
+	if e.ordinaryPrefetchInFlight < maxOrdinaryPrefetchInFlight && !now.Before(e.nextPrefetch) {
+		isOrdinary := func(src model.Source) bool { return !src.PrefetchUnlimited }
+		if !addJob(isOrdinary, false) {
+			addJob(isOrdinary, true)
+		}
 	}
 	for _, source := range sources {
 		if source.Enabled && source.Status != "error" && source.PrefetchUnlimited && !e.prefetchInFlight[source.ID] && !now.Before(e.unlimitedPrefetchPace[source.ID]) {
-			addJob(func(src model.Source) bool { return src.ID == source.ID })
+			addJob(func(src model.Source) bool { return src.ID == source.ID }, false)
 		}
 	}
 	if len(jobs) == 0 {
@@ -1124,8 +1139,8 @@ func (e *Engine) runPrefetch(batch *prefetchBatch, source model.Source) {
 		e.replenishMu.Lock()
 		defer e.replenishMu.Unlock()
 		delete(e.prefetchInFlight, source.ID)
-		if !source.PrefetchUnlimited {
-			e.ordinaryPrefetchInFlight = false
+		if !source.PrefetchUnlimited && e.ordinaryPrefetchInFlight > 0 {
+			e.ordinaryPrefetchInFlight--
 		}
 	}()
 
@@ -1152,6 +1167,9 @@ func (e *Engine) runPrefetch(batch *prefetchBatch, source model.Source) {
 		return
 	}
 	if res == nil {
+		if !sample.Available {
+			e.recordPrefetchFailureLocked(source, time.Now())
+		}
 		e.recordCacheHealth(*sample)
 		return
 	}
@@ -1159,6 +1177,7 @@ func (e *Engine) runPrefetch(batch *prefetchBatch, source model.Source) {
 		e.clearPrefetchFlag(res.ImageID)
 		return
 	}
+	delete(e.prefetchFailures, source.ID)
 	e.distPool.Push(poolEntryFromResult(res))
 	e.lastPrefetch.Store(&PrefetchRefill{ImageID: res.ImageID, SourceName: res.SourceName, AddedAt: time.Now()})
 	e.recordCacheHealth(*sample)
@@ -1275,15 +1294,102 @@ func (e *Engine) pausePrefetch(src model.Source, until time.Time) {
 	}
 }
 
+func unlimitedSourceCap(poolSize int) int {
+	share := (poolSize*unlimitedPoolShareNumerator + unlimitedPoolShareDenom - 1) / unlimitedPoolShareDenom
+	return max(maxPoolPerSource, share)
+}
+
+func prefetchFailureBackoff(failures int) time.Duration {
+	switch {
+	case failures <= 1:
+		return time.Minute
+	case failures == 2:
+		return 3 * time.Minute
+	case failures == 3:
+		return 5 * time.Minute
+	default:
+		return 15 * time.Minute
+	}
+}
+
+func (e *Engine) recordPrefetchFailureLocked(src model.Source, now time.Time) {
+	if e.prefetchFailures == nil {
+		e.prefetchFailures = make(map[int64]int)
+	}
+	if e.prefetchCooldown == nil {
+		e.prefetchCooldown = make(map[string]time.Time)
+	}
+	e.prefetchFailures[src.ID]++
+	until := now.Add(prefetchFailureBackoff(e.prefetchFailures[src.ID]))
+	key := "source:" + strconv.FormatInt(src.ID, 10)
+	e.prefetchCooldown[key] = maxTime(e.prefetchCooldown[key], until)
+}
+
+// PurgeSourcePool removes cached pool entries belonging to sourceID and resets its failure backoff.
+func (e *Engine) PurgeSourcePool(sourceID int64) {
+	if sourceID <= 0 {
+		return
+	}
+	if e.distPool != nil {
+		for _, imgID := range e.distPool.RemoveBySource(sourceID) {
+			e.clearPrefetchFlag(imgID)
+		}
+	}
+	e.ResetSourcePrefetchBackoff(sourceID)
+}
+
+// ResetSourcePrefetchBackoff clears backoff cooldown for a source after config/status changes.
+func (e *Engine) ResetSourcePrefetchBackoff(sourceID int64) {
+	if sourceID <= 0 {
+		return
+	}
+	e.replenishMu.Lock()
+	defer e.replenishMu.Unlock()
+	delete(e.prefetchFailures, sourceID)
+	delete(e.prefetchCooldown, "source:"+strconv.FormatInt(sourceID, 10))
+}
+
+// TrimPool shrinks the in-memory pool to at most limit entries and clears their pooled flags.
+func (e *Engine) TrimPool(limit int) {
+	if e.distPool == nil {
+		return
+	}
+	for _, imgID := range e.distPool.TrimTo(limit) {
+		e.clearPrefetchFlag(imgID)
+	}
+}
+
 // pickPrefetchSource and reservePrefetchSource run under replenishMu.
 func (e *Engine) pickPrefetchSource(candidates []model.Source, sourceCounts, caps map[int64]int, reserve int, now time.Time, eligible func(model.Source) bool) (model.Source, bool) {
+	return e.pickPrefetchSourceBalanced(candidates, sourceCounts, caps, nil, "", reserve, now, eligible, false)
+}
+
+func (e *Engine) pickPrefetchSourceBalanced(candidates []model.Source, sourceCounts, caps map[int64]int, sourceTagCounts map[int64]map[string]int, tag string, reserve int, now time.Time, eligible func(model.Source) bool, relaxed bool) (model.Source, bool) {
+	distinctSources := make(map[int64]struct{})
+	if reserve > 0 && tag != "" {
+		for _, src := range candidates {
+			distinctSources[src.ID] = struct{}{}
+		}
+	}
+	tagSourceCap := 0
+	if len(distinctSources) > 1 {
+		tagSourceCap = max(2, (reserve+len(distinctSources)-1)/len(distinctSources))
+	}
+
 	var filtered []model.Source
+	var balanced []model.Source
 	for _, src := range candidates {
 		if !eligible(src) || e.prefetchInFlight[src.ID] {
 			continue
 		}
-		if reserve == 0 && sourceCounts[src.ID] >= max(caps[src.ID], minPoolPerSource) {
-			continue
+		if reserve == 0 {
+			limit := max(caps[src.ID], minPoolPerSource)
+			if relaxed && !src.PrefetchUnlimited {
+				limit = max(limit*2, maxPoolPerSource*2)
+			}
+			if sourceCounts[src.ID] >= limit {
+				continue
+			}
 		}
 		if src.PrefetchUnlimited && now.Before(e.unlimitedPrefetchPace[src.ID]) {
 			continue
@@ -1292,9 +1398,16 @@ func (e *Engine) pickPrefetchSource(candidates []model.Source, sourceCounts, cap
 		for _, key := range prefetchKeys(src) {
 			cooling = cooling || now.Before(e.prefetchCooldown[key]) || (!src.PrefetchUnlimited && now.Before(e.prefetchPace[key]))
 		}
-		if !cooling {
-			filtered = append(filtered, src)
+		if cooling {
+			continue
 		}
+		filtered = append(filtered, src)
+		if tagSourceCap > 0 && sourceTagCounts[src.ID][tag] < tagSourceCap {
+			balanced = append(balanced, src)
+		}
+	}
+	if len(balanced) > 0 {
+		return weightedPick(balanced), true
 	}
 	if len(filtered) == 0 {
 		return model.Source{}, false
@@ -1315,7 +1428,7 @@ func (e *Engine) reservePrefetchSource(selected model.Source, now time.Time) {
 		return
 	}
 
-	e.ordinaryPrefetchInFlight = true
+	e.ordinaryPrefetchInFlight++
 	e.nextPrefetch = now.Add(prefetchInterval)
 	if e.prefetchPace == nil {
 		e.prefetchPace = make(map[string]time.Time)
@@ -1336,7 +1449,14 @@ func (e *Engine) fetchPrefetch(parent context.Context, selected model.Source, ti
 
 	ctx, cancel := context.WithTimeout(parent, effectiveSourceTimeout(selected, timeout))
 	defer cancel()
-	req, err := e.newFetchRequest(ctx, selected, "")
+	prefetchUA := ""
+	if hasCategory(selected.Categories, "adaptive") && e.distPool != nil {
+		horiz, vert := e.distPool.AdaptiveOrientationCounts()
+		if vert < horiz {
+			prefetchUA = defaultMobileUA
+		}
+	}
+	req, err := e.newFetchRequest(ctx, selected, prefetchUA)
 	if err != nil {
 		return failed(selected.URL, 0, "接口地址无效："+err.Error())
 	}
@@ -1368,7 +1488,17 @@ func (e *Engine) fetchPrefetch(parent context.Context, selected model.Source, ti
 			srcCats = []string{}
 		}
 		origURL := imageURL
-		cached, cacheErr := e.imageStore.downloadAndStore(parent, origURL, selected.URL, selected.ID, selected.Name, srcCats, selected.Headers, true, identity)
+		downloadHeaders := selected.Headers
+		if prefetchUA != "" {
+			downloadHeaders = maps.Clone(selected.Headers)
+			if downloadHeaders == nil {
+				downloadHeaders = make(map[string]string, 1)
+			}
+			downloadHeaders["User-Agent"] = prefetchUA
+		}
+		downloadCtx, cancelDownload := context.WithTimeout(parent, prefetchDownloadTimeout)
+		cached, cacheErr := e.imageStore.downloadAndStore(downloadCtx, origURL, selected.URL, selected.ID, selected.Name, srcCats, downloadHeaders, true, identity)
+		cancelDownload()
 		if cacheErr != nil {
 			if errors.Is(cacheErr, errImageBelowMinimum) || parent.Err() != nil {
 				return nil, nil

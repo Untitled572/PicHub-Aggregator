@@ -271,7 +271,7 @@ func TestUnlimitedPrefetchSkipsNormalPacingButRespectsUpstreamRefusal(t *testing
 	now := time.Now()
 	e.reservePrefetchSource(src, now)
 	delete(e.prefetchInFlight, src.ID)
-	e.ordinaryPrefetchInFlight = false
+	e.ordinaryPrefetchInFlight = 0
 	if _, ok := e.pickPrefetchSource([]model.Source{src}, nil, nil, 15, now, always); ok {
 		t.Fatal("limited source started a second request")
 	}
