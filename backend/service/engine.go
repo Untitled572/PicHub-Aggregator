@@ -33,6 +33,7 @@ const (
 	prefetchSourceInterval      = 10 * time.Second
 	prefetchTagReserve          = 15
 	distributionTimeout         = 8 * time.Second
+	unlimitedSourceTimeout      = 10 * time.Second
 	distributionDownloadTimeout = 4 * time.Second
 	// maxPoolPerSource 单源池条目封顶
 	maxPoolPerSource = 8
@@ -191,12 +192,6 @@ func (e *Engine) RandomImageContext(ctx context.Context, category, format, orien
 }
 
 func (e *Engine) randomImage(parent context.Context, category, format, orientation, clientUA string, allowedSources map[int64]bool) (result *Result, code int, err error) {
-	budget, stop := context.WithTimeout(parent, distributionTimeout)
-	defer stop()
-	if err := budget.Err(); err != nil {
-		return nil, 0, err
-	}
-
 	defer func() {
 		if result != nil && result.FileID != "" && result.SourceID > 0 && e.imageStore != nil {
 			e.imageStore.MoveToRoot(result.FileID, result.SourceID)
@@ -214,6 +209,8 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 	exclSet := exclusiveTagSet(tags)
 
 	if settings.ProxyMode && e.distPool != nil {
+		poolCtx, stopPool := context.WithTimeout(parent, distributionTimeout)
+		defer stopPool()
 		var poolResult *Result
 		single := len(queryCats) == 1
 		hasExcl := hasExclusiveTag(tags, queryCats)
@@ -244,7 +241,7 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 				break
 			}
 			logger.System("pool entry %s no longer exists on disk, skip", poolResult.FileID)
-			if err := budget.Err(); err != nil {
+			if err := poolCtx.Err(); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -292,7 +289,16 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 		return nil, 0, fmt.Errorf("no available sources")
 	}
 
-	timeout := time.Duration(settings.Timeout) * time.Millisecond
+	liveBudget := distributionTimeout
+	for _, source := range candidates {
+		if source.PrefetchUnlimited {
+			liveBudget = max(liveBudget, unlimitedSourceTimeout+distributionDownloadTimeout+time.Second)
+			break
+		}
+	}
+	budget, stop := context.WithTimeout(parent, liveBudget)
+	defer stop()
+	configuredTimeout := time.Duration(settings.Timeout) * time.Millisecond
 
 	maxAttempts := 3
 	if orientation != "" && (hasCategory(queryCats, "adaptive") || (e.imageStore != nil && settings.ProxyMode)) {
@@ -308,13 +314,14 @@ func (e *Engine) randomImage(parent context.Context, category, format, orientati
 		candidates = append(candidates[:selectedIndex], candidates[selectedIndex+1:]...)
 
 		attemptDeadline, _ := budget.Deadline()
-		if len(candidates) > 0 {
+		if len(candidates) > 0 && !selected.PrefetchUnlimited {
 			// Reserve time for another branch if the API or image download stalls.
 			now := time.Now()
 			attemptDeadline = now.Add(attemptDeadline.Sub(now) / 2)
 		}
 		checkOrientation := requestOrientation(selected, queryCats, orientation, explicitOrientation)
 
+		timeout := effectiveSourceTimeout(selected, configuredTimeout)
 		ctx, cancel := context.WithTimeout(budget, min(timeout, time.Until(attemptDeadline)))
 		req, err := e.newFetchRequest(ctx, selected, clientUA)
 		if err != nil {
@@ -499,6 +506,13 @@ func hasExclusiveTag(tags []model.Tag, ids []string) bool {
 		}
 	}
 	return false
+}
+
+func effectiveSourceTimeout(source model.Source, configured time.Duration) time.Duration {
+	if source.PrefetchUnlimited {
+		return max(configured, unlimitedSourceTimeout)
+	}
+	return configured
 }
 
 // exclusiveTagSet 收集所有 exclusive 标签 ID, 用于池消费隔离
@@ -1320,7 +1334,7 @@ func (e *Engine) fetchPrefetch(parent context.Context, selected model.Source, ti
 		return nil, &HealthResult{ID: selected.ID, Name: selected.Name, URL: target, StatusCode: statusCode, LatencyMs: time.Since(started).Milliseconds(), Available: false, Error: "缓存预取失败：" + reason, Reason: "分发池预取", Origin: "cache", CheckedAt: time.Now()}
 	}
 
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(parent, effectiveSourceTimeout(selected, timeout))
 	defer cancel()
 	req, err := e.newFetchRequest(ctx, selected, "")
 	if err != nil {

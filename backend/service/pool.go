@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math/rand/v2"
 	"strings"
 	"sync"
 
@@ -51,11 +52,19 @@ func (p *DistributionPool) PopMatching(matchFn func(entry *PoolEntry) bool) *Res
 	defer p.mu.Unlock()
 
 	for i, entry := range p.items {
-		if matchFn(entry) {
-			res := entryToResult(entry)
-			p.items = append(p.items[:i], p.items[i+1:]...)
-			return res
+		if !matchFn(entry) {
+			continue
 		}
+		matches := []int{i}
+		for j := i + 1; j < len(p.items); j++ {
+			if matchFn(p.items[j]) {
+				matches = append(matches, j)
+			}
+		}
+		i = matches[rand.IntN(len(matches))]
+		res := entryToResult(p.items[i])
+		p.items = append(p.items[:i], p.items[i+1:]...)
+		return res
 	}
 	return nil
 }

@@ -285,6 +285,55 @@ func TestUnlimitedPrefetchSkipsNormalPacingButRespectsUpstreamRefusal(t *testing
 	}
 }
 
+func TestUnlimitedPrefetchGetsTenSecondRequestTimeout(t *testing.T) {
+	st, images, _, picture := newTestImageStore(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"url":%q}`, picture.URL)
+	}))
+	defer upstream.Close()
+	src := addHealthSource(t, st, model.Source{
+		Name: "unlimited", URL: upstream.URL, RespType: "json", Enabled: true, Weight: 1, PrefetchUnlimited: true,
+	})
+	e := &Engine{store: st, imageStore: images, httpClient: upstream.Client()}
+
+	result, sample := e.fetchPrefetch(context.Background(), src, 50*time.Millisecond)
+	if result == nil || sample == nil || !sample.Available {
+		t.Fatalf("unlimited source should receive at least ten seconds instead of the configured timeout: result=%+v sample=%+v", result, sample)
+	}
+}
+
+func TestUnlimitedSourceGetsTenSecondLiveRequestTimeout(t *testing.T) {
+	st, images, _, picture := newTestImageStore(t)
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ProxyMode, settings.Timeout = true, 50
+	if err := st.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"url":%q}`, picture.URL)
+	}))
+	defer upstream.Close()
+	addHealthSource(t, st, model.Source{
+		Name: "unlimited", URL: upstream.URL, RespType: "json", Enabled: true, Weight: 1, PrefetchUnlimited: true,
+	})
+	e := &Engine{
+		store: st, imageStore: images, httpClient: upstream.Client(), distPool: NewDistributionPool(),
+		demandTracker: NewDemandTracker(), sourceDemand: NewSourceDemandTracker(),
+	}
+
+	result, status, err := e.RandomImageContext(context.Background(), "", "json", "", "")
+	if err != nil || status != http.StatusOK || result == nil || result.SourceName != "unlimited" {
+		t.Fatalf("unlimited source live request should use the ten second timeout: result=%+v status=%d err=%v", result, status, err)
+	}
+}
+
 func TestUnlimitedPrefetchRunsParallelWithoutConsumingOrdinaryPacing(t *testing.T) {
 	st, images, _, picture := newTestImageStore(t)
 	settings, err := st.GetSettings()
@@ -515,10 +564,15 @@ func TestRestorePrefetchAfterReopeningDatabase(t *testing.T) {
 			t.Fatalf("existing cached file %q removed: %v", id, err)
 		}
 	}
-	for _, want := range []string{older.FileID, first.FileID, second.FileID, disabledImage.FileID, stoppedImage.FileID, deletedImage.FileID, saved.FileID} {
+	expected := map[string]bool{
+		older.FileID: true, first.FileID: true, second.FileID: true,
+		disabledImage.FileID: true, stoppedImage.FileID: true, deletedImage.FileID: true, saved.FileID: true,
+	}
+	for range expected {
 		actual, _, err := e.RandomImage("sample", "json", "square", "")
-		if err != nil || actual == nil || actual.FileID != want {
-			t.Fatalf("restored request: got %+v, want %s, err=%v", actual, want, err)
+		if err != nil || actual == nil || !expected[actual.FileID] {
+			t.Fatalf("restored request: got %+v, expected one of %v, err=%v", actual, expected, err)
 		}
+		delete(expected, actual.FileID)
 	}
 }

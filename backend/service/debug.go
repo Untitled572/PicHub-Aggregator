@@ -143,6 +143,7 @@ func (e *Engine) debugImage(parent context.Context, category, format, orientatio
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
+	timeout = effectiveSourceTimeout(*src, timeout)
 	ctx, cancel := context.WithTimeout(parent, timeout+debugImageDownloadTimeout)
 	defer cancel()
 	wantImage, _ := parent.Value(debugImageResponseKey{}).(bool)
